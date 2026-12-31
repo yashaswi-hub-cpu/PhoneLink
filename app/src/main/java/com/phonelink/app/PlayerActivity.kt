@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -16,6 +17,11 @@ import android.widget.VideoView
 import java.net.URL
 
 class PlayerActivity : Activity() {
+    companion object {
+        /** Saved photos of the folder being viewed: (url, name). */
+        var gallery: List<Pair<String, String>> = emptyList()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Lan.start(applicationContext)
@@ -31,6 +37,29 @@ class PlayerActivity : Activity() {
             iv.scaleType = ImageView.ScaleType.FIT_CENTER
             iv.setBackgroundColor(Color.BLACK)
             setContentView(iv)
+            var at = gallery.indexOfFirst { it.first == url }
+            var downX = 0f
+            iv.setOnTouchListener { _, ev ->
+                if (ev.action == MotionEvent.ACTION_DOWN) downX = ev.x
+                if (ev.action == MotionEvent.ACTION_UP && at >= 0) {
+                    val dx = ev.x - downX
+                    val next = if (dx < -100) at + 1 else if (dx > 100) at - 1 else at
+                    if (next != at && next in gallery.indices) {
+                        at = next
+                        title = gallery[at].second
+                        val o = BitmapFactory.Options()
+                        val file = Uri.parse(gallery[at].first).path
+                        o.inJustDecodeBounds = true
+                        BitmapFactory.decodeFile(file, o)
+                        var s = 1
+                        while (o.outWidth / s > 2048 || o.outHeight / s > 2048) s *= 2
+                        o.inJustDecodeBounds = false
+                        o.inSampleSize = s
+                        iv.setImageBitmap(BitmapFactory.decodeFile(file, o))
+                    }
+                }
+                true
+            }
             Thread {
                 try {
                     val ins = if (remote) Lan.open(URL(url)).getInputStream() else URL(url).openStream()

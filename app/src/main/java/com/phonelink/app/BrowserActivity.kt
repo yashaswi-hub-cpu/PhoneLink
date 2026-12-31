@@ -12,7 +12,15 @@ import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.view.ViewGroup
-import android.widget.ArrayAdapter
+import android.widget.BaseAdapter
+import android.widget.CheckBox
+import android.widget.ImageView
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.LruCache
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -62,7 +70,19 @@ class BrowserActivity : Activity() {
     private lateinit var pathView: TextView
     private lateinit var status: TextView
     private lateinit var lv: ListView
-    private lateinit var ad: ArrayAdapter<String>
+    private lateinit var ad: BaseAdapter
+    private var selecting = false
+    private var busy = false
+    private val picked = LinkedHashSet<String>()
+    private lateinit var selBar: LinearLayout
+    private lateinit var countView: TextView
+    private lateinit var allBtn: Button
+    private lateinit var downBtn: Button
+    private lateinit var offBtn: Button
+    private lateinit var selBtn: Button
+    private val thumbs = object : LruCache<String, Bitmap>(8 shl 20) {
+        override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -104,20 +124,77 @@ class BrowserActivity : Activity() {
         val bar1 = LinearLayout(this)
         bar1.addView(back, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar1.addView(send, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val syncHere = Button(this)
+        syncHere.text = "Sync this folder"
+        syncHere.setOnClickListener { addSync(path, true) }
         val bar2 = LinearLayout(this)
+        selBtn = Button(this)
+        selBtn.text = "Select"
+        selBtn.setOnClickListener {
+            if (selecting) endSelect() else {
+                selecting = true
+                updateSel()
+            }
+        }
+        bar2.addView(selBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar2.addView(hist, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar2.addView(speed, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bar2.addView(syncHere, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        ad = ArrayAdapter(this, android.R.layout.simple_list_item_1, ArrayList<String>())
+        ad = object : BaseAdapter() {
+            override fun getCount() = items.size
+            override fun getItem(i: Int): Any = items[i]
+            override fun getItemId(i: Int) = i.toLong()
+            override fun getView(i: Int, v: View?, parent: ViewGroup?): View = row(items[i], v)
+        }
         lv = ListView(this)
         lv.adapter = ad
         lv.isFastScrollEnabled = true
-        lv.setOnItemClickListener { _, _, i, _ -> if (i < items.size) open(items[i]) }
+        lv.setOnItemClickListener { _, _, i, _ ->
+            if (i < items.size) {
+                if (selecting) toggle(items[i].name) else open(items[i])
+            }
+        }
+        lv.setOnItemLongClickListener { _, _, i, _ ->
+            if (i < items.size) {
+                if (selecting) toggle(items[i].name)
+                else {
+                    selecting = true
+                    toggle(items[i].name)
+                }
+                true
+            } else false
+        }
+
+        countView = TextView(this)
+        countView.textSize = 16f
+        countView.setPadding(dp(12), 0, dp(12), 0)
+        allBtn = Button(this)
+        allBtn.setOnClickListener {
+            if (picked.size == items.size) picked.clear() else items.forEach { picked.add(it.name) }
+            updateSel()
+        }
+        downBtn = Button(this)
+        downBtn.text = "Download"
+        downBtn.setOnClickListener { batch(false) }
+        offBtn = Button(this)
+        offBtn.text = "Offline"
+        offBtn.setOnClickListener { batch(true) }
+        val selRow = LinearLayout(this)
+        for (b in listOf(allBtn, downBtn, offBtn)) {
+            selRow.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        selBar = LinearLayout(this)
+        selBar.orientation = LinearLayout.VERTICAL
+        selBar.addView(countView)
+        selBar.addView(selRow)
+        selBar.visibility = View.GONE
 
         col.addView(pathView)
         col.addView(status)
         col.addView(bar1)
         col.addView(bar2)
+        col.addView(selBar)
         col.addView(lv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(col)
         load("")
@@ -208,12 +285,14 @@ class BrowserActivity : Activity() {
     }
 
     private fun show(p: String, list: List<Item>) {
+        if (p != path) {
+            picked.clear()
+            selecting = false
+        }
         items = list
         path = p
-        ad.setNotifyOnChange(false)
-        ad.clear()
-        ad.addAll(list.map { if (it.dir) "[+]  ${it.name}" else "${it.name}  (${fmtSize(it.size)})" })
-        ad.notifyDataSetChanged()
+        picked.retainAll(list.map { it.name }.toSet())
+        updateSel()
         pathView.text = "/$p"
         if (shown != p) lv.setSelection(0)
         shown = p
@@ -265,8 +344,18 @@ class BrowserActivity : Activity() {
         }
     }
 
+    // ---- selective sync: only what is selected here is ever synced ----
+    private fun addSync(rel: String, dir: Boolean) {
+        if (sid.isEmpty()) {
+            toast("Sync needs a remembered phone: connect with 'Remember this phone' ticked")
+            return
+        }
+        toast(SyncStore.addSelection(applicationContext, sid, sname, rel, dir))
+    }
+
     private fun goUp() {
-        if (path.isEmpty()) finish() else load(path.substringBeforeLast('/', ""))
+        if (selecting) endSelect()
+        else if (path.isEmpty()) finish() else load(path.substringBeforeLast('/', ""))
     }
 
     @Deprecated("Deprecated in Java")
@@ -278,19 +367,28 @@ class BrowserActivity : Activity() {
             load(rel)
             return
         }
-        if (offline) {
-            toast("Offline: connect to open or download this file")
+        val e = extOf(item.name)
+        val saved = savedCopy(rel, item.size)
+        if (saved != null) {
+            openSaved(saved, rel, item)
             return
         }
-        val e = extOf(item.name)
+        if (offline) {
+            toast("Not saved offline")
+            return
+        }
         val canView = e in VIDEO || e in AUDIO || e in IMAGE
         val labels = ArrayList<String>()
         labels.add("Open with...")
         if (canView) labels.add("Play / View here")
         labels.add("Download")
+        labels.add("Save offline")
+        labels.add("Sync (keep a copy)")
         AlertDialog.Builder(this).setTitle(item.name).setItems(labels.toTypedArray()) { _, w ->
             when (labels[w]) {
+                "Sync (keep a copy)" -> addSync(rel, false)
                 "Open with..." -> openWith(rel, item)
+                "Save offline" -> runBatch(listOf(item), true)
                 "Play / View here" -> {
                     History.add(applicationContext, "play", item.name, item.size, true, 0.0, sname, "")
                     startActivity(
@@ -302,6 +400,190 @@ class BrowserActivity : Activity() {
                 else -> download(rel, item.name, item.size)
             }
         }.show()
+    }
+
+    // ---- multiple select ----
+    private fun relOf(name: String) = if (path.isEmpty()) name else "$path/$name"
+
+    private fun toggle(name: String) {
+        if (!picked.remove(name)) picked.add(name)
+        updateSel()
+    }
+
+    private fun endSelect() {
+        selecting = false
+        picked.clear()
+        updateSel()
+    }
+
+    private fun updateSel() {
+        selBar.visibility = if (selecting) View.VISIBLE else View.GONE
+        selBtn.text = if (selecting) "Cancel" else "Select"
+        countView.text = "${picked.size} of ${items.size} selected"
+        allBtn.text = if (items.isNotEmpty() && picked.size == items.size) "Unselect all" else "Select all"
+        downBtn.isEnabled = !offline && !busy && picked.isNotEmpty()
+        offBtn.isEnabled = !offline && !busy && picked.isNotEmpty()
+        ad.notifyDataSetChanged()
+    }
+
+    private fun row(item: Item, old: View?): View {
+        val r = (old as? LinearLayout) ?: LinearLayout(this).also {
+            it.gravity = Gravity.CENTER_VERTICAL
+            it.setPadding(dp(10), dp(8), dp(10), dp(8))
+            val check = CheckBox(this)
+            check.isClickable = false
+            check.isFocusable = false
+            val img = ImageView(this)
+            img.scaleType = ImageView.ScaleType.CENTER_CROP
+            val text = TextView(this)
+            text.textSize = 16f
+            text.setPadding(dp(8), dp(6), 0, dp(6))
+            it.addView(check)
+            it.addView(img, LinearLayout.LayoutParams(dp(48), dp(48)))
+            it.addView(text, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        val check = r.getChildAt(0) as CheckBox
+        val img = r.getChildAt(1) as ImageView
+        val text = r.getChildAt(2) as TextView
+        check.visibility = if (selecting) View.VISIBLE else View.GONE
+        check.isChecked = item.name in picked
+        val saved = if (item.dir) null else savedCopy(relOf(item.name), item.size)
+        text.text = if (item.dir) "[+]  ${item.name}"
+        else "${item.name}  (${fmtSize(item.size)})" + if (saved != null) "  \u2713 offline" else ""
+        img.setImageDrawable(null)
+        img.tag = saved?.path
+        if (saved != null && extOf(item.name) in IMAGE) {
+            img.visibility = View.VISIBLE
+            thumb(saved, img)
+        } else img.visibility = View.GONE
+        return r
+    }
+
+    private fun thumb(f: File, img: ImageView) {
+        val key = f.path
+        thumbs.get(key)?.let { img.setImageBitmap(it); return }
+        pool.execute {
+            val o = BitmapFactory.Options()
+            o.inJustDecodeBounds = true
+            BitmapFactory.decodeFile(key, o)
+            var s = 1
+            while (o.outWidth / s > 192 || o.outHeight / s > 192) s *= 2
+            val o2 = BitmapFactory.Options()
+            o2.inSampleSize = s
+            val bmp = BitmapFactory.decodeFile(key, o2) ?: return@execute
+            thumbs.put(key, bmp)
+            runOnUiThread { if (img.tag == key) img.setImageBitmap(bmp) }
+        }
+    }
+
+    // ---- offline copies ----
+    private fun savedCopy(rel: String, size: Long): File? {
+        val f = Offline.copy(applicationContext, cacheKey(), rel) ?: return null
+        return if (f.isFile && f.length() == size) f else null
+    }
+
+    private fun openSaved(f: File, rel: String, item: Item) {
+        val e = extOf(item.name)
+        if (e in IMAGE) {
+            val list = items.mapNotNull { x ->
+                if (x.dir || extOf(x.name) !in IMAGE) null
+                else savedCopy(relOf(x.name), x.size)?.let { Pair(Uri.fromFile(it).toString(), x.name) }
+            }
+            PlayerActivity.gallery = list
+        }
+        if (e in VIDEO || e in AUDIO || e in IMAGE) {
+            startActivity(
+                Intent(this, PlayerActivity::class.java)
+                    .putExtra("url", Uri.fromFile(f).toString()).putExtra("name", item.name)
+            )
+        } else {
+            try {
+                Opener.openFile(this, f, item.name)
+            } catch (ex: Exception) {
+                toast("No app can open this")
+            }
+        }
+    }
+
+    // ---- download / save offline many files (folders included) ----
+    private fun batch(keep: Boolean) {
+        val chosen = items.filter { it.name in picked }
+        endSelect()
+        runBatch(chosen, keep)
+    }
+
+    private fun collect(rel: String, item: Item, out: MutableList<Pair<String, Item>>) {
+        if (!item.dir) {
+            out.add(Pair(rel, item))
+            return
+        }
+        val txt = retry(3) {
+            val c = conn("list", rel)
+            if (c.responseCode != 200) fail(c)
+            c.inputStream.bufferedReader().use { it.readText() }
+        }
+        Offline.save(applicationContext, cacheKey(), rel, txt)
+        for (x in parseItems(txt)) collect("$rel/${x.name}", x, out)
+    }
+
+    private fun runBatch(chosen: List<Item>, keep: Boolean) {
+        if (chosen.isEmpty()) return
+        if (busy) {
+            toast("Wait for the current download")
+            return
+        }
+        busy = true
+        val base = path
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        pool.execute {
+            var ok = 0
+            var bad = 0
+            try {
+                val files = ArrayList<Pair<String, Item>>()
+                setStatus("Reading list...")
+                for (x in chosen) collect(if (base.isEmpty()) x.name else "$base/${x.name}", x, files)
+                val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                for ((n, pair) in files.withIndex()) {
+                    val (rel, item) = pair
+                    var part: File? = null
+                    try {
+                        var target = if (keep) {
+                            Offline.copy(applicationContext, cacheKey(), rel) ?: throw IOException("bad name")
+                        } else {
+                            val sub = if (base.isEmpty()) rel else rel.removePrefix("$base/")
+                            val f = File(downloads, sub)
+                            if (!f.canonicalPath.startsWith(downloads.canonicalPath + "/")) throw IOException("bad name")
+                            f
+                        }
+                        if (!keep || savedCopy(rel, item.size) == null) {
+                            val dir = target.parentFile ?: throw IOException("bad folder")
+                            dir.mkdirs()
+                            if (!keep && target.exists()) target = File(dir, "${System.currentTimeMillis()}_${item.name}")
+                            val tmp = File(dir, target.name + ".part")
+                            part = tmp
+                            tmp.delete()
+                            val sp = fetchTo(rel, item.size, tmp, "${n + 1}/${files.size} ${item.name}")
+                            if (keep) target.delete()
+                            if (!tmp.renameTo(target)) throw IOException("cannot save")
+                            if (!keep) History.add(applicationContext, "down", item.name, item.size, true, sp, sname, target.absolutePath)
+                        }
+                        ok++
+                    } catch (e: Exception) {
+                        part?.delete()
+                        bad++
+                    }
+                }
+                val what = if (keep) "saved offline" else "saved to Downloads"
+                setStatus("$ok $what" + if (bad > 0) ", $bad failed" else "")
+            } catch (e: Exception) {
+                setStatus("Failed: ${e.message}")
+            }
+            runOnUiThread {
+                busy = false
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                updateSel()
+            }
+        }
     }
 
     /** Lets the user pick the app. Video / audio stream straight into it; other types are fetched first. */

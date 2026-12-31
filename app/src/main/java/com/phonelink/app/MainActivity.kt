@@ -56,6 +56,7 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
         }
         title = "PhoneLink"
+        SyncScheduler.apply(applicationContext)
         val prefs = getSharedPreferences("p", MODE_PRIVATE)
         val pad = dp(16)
 
@@ -110,6 +111,13 @@ class MainActivity : Activity() {
         go.setOnClickListener { connectNew(prefs) }
         col.addView(newHead); col.addView(ipBox); col.addView(pinBox); col.addView(remember); col.addView(go)
 
+        // ---------- sync ----------
+        val syncBtn = Button(this)
+        syncBtn.text = "Sync: keep copies, two-way"
+        syncBtn.setOnClickListener { startActivity(Intent(this, SyncActivity::class.java)) }
+        col.addView(head("Sync"))
+        col.addView(syncBtn)
+
         // ---------- history ----------
         val hist = Button(this)
         hist.text = "History"
@@ -128,9 +136,6 @@ class MainActivity : Activity() {
         sv.addView(col)
         setContentView(sv)
 
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
     }
 
     override fun onResume() {
@@ -232,8 +237,11 @@ class MainActivity : Activity() {
         busy("Looking for ${d.name}...")
         Thread {
             try {
-                val h = Connector.locate(d.id, d.ip)
-                    ?: throw Exception("${d.name} not found. Start sharing there and use the same Wi-Fi / hotspot.")
+                val h = Connector.locate(d.id, d.ip) ?: remoteIfAnswers(d)
+                    ?: throw Exception(
+                        "${d.name} not found. Start sharing there and use the same Wi-Fi / hotspot, " +
+                            "or set a remote address in Sync (Tailscale on both phones, other phone online)."
+                    )
                 runOnUiThread { busy("Logging in...") }
                 val ses = Connector.auth(applicationContext, h, d.id)
                 runOnUiThread {
@@ -247,6 +255,14 @@ class MainActivity : Activity() {
                 }
             }
         }.start()
+    }
+
+    /** The remote (Tailscale) address of a saved phone, but only if that phone really answers there. */
+    private fun remoteIfAnswers(d: Trust.Dev): String? {
+        val rh = SyncStore.remoteHost(applicationContext, d.id)
+        if (rh.isEmpty()) return null
+        val h = Connector.hello(rh, 3000)
+        return if (h != null && h.id == d.id) rh else null
     }
 
     /** Browse the folders last seen on that phone, with no connection. */

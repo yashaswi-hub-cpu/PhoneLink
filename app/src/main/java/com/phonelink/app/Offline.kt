@@ -16,6 +16,13 @@ object Offline {
     private fun file(ctx: Context, key: String, path: String): File =
         File(dir(ctx, key), Crypto.hex(MessageDigest.getInstance("SHA-1").digest(path.toByteArray())) + ".json")
 
+    /** Where the offline copy of a file lives. Null if the path tries to leave the folder. */
+    fun copy(ctx: Context, key: String, rel: String): File? {
+        val base = File(dir(ctx, key), "files")
+        val f = File(base, rel)
+        return if (f.canonicalPath.startsWith(base.canonicalPath + "/")) f else null
+    }
+
     fun save(ctx: Context, key: String, path: String, listing: String) {
         try {
             dir(ctx, key).mkdirs()

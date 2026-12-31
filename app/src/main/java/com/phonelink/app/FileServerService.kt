@@ -17,6 +17,9 @@ import android.os.PowerManager
 import android.webkit.MimeTypeMap
 import fi.iki.elonen.NanoHTTPD
 import fi.iki.elonen.NanoHTTPD.Response.Status
+import com.phonelink.app.sync.NetCheck
+import com.phonelink.app.sync.SyncServerCore
+import java.io.ByteArrayInputStream
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -49,8 +52,7 @@ class FileServerService : Service() {
             NotificationChannel("srv", "PhoneLink server", NotificationManager.IMPORTANCE_LOW)
         )
         val n = Notification.Builder(this, "srv")
-            .setContentTitle("PhoneLink is sharing storage")
-            .setContentText("Port $PORT")
+            .setContentTitle("PhoneLink")
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentIntent(
                 PendingIntent.getActivity(
@@ -112,6 +114,9 @@ class Server(private val ctx: Context, private val pin: String) : NanoHTTPD(PORT
     private val temp = ConcurrentHashMap<String, Trust.Dev>()  // phones allowed only until sharing stops
 
     private fun trusted(id: String): Trust.Dev? = Trust.client(ctx, id) ?: temp[id]
+
+    // sync endpoints (/sync/...): same storage rules as browsing, plus staging files, a trash folder and "expect" checks
+    private val syncCore = SyncServerCore(SyncServerCore.Roots { name -> volumes().firstOrNull { it.first == name }?.second })
     private val protRx = Regex("^/storage/[^/]+(/\\d+)?/Android/(data|obb)(/.*)?$")
     private val cmp = Comparator<Entry> { a, b ->
         if (a.d != b.d) (if (a.d) -1 else 1) else String.CASE_INSENSITIVE_ORDER.compare(a.n, b.n)
@@ -120,7 +125,10 @@ class Server(private val ctx: Context, private val pin: String) : NanoHTTPD(PORT
     private fun Map<String, List<String>>.p(k: String): String = this[k]?.firstOrNull() ?: ""
 
     override fun serve(session: IHTTPSession): Response = try {
-        route(session, session.parameters)
+        // only phones on a local network, hotspot or Tailscale are answered; the public internet gets nothing
+        val peer = session.headers["remote-addr"] ?: session.headers["http-client-ip"] ?: ""
+        if (!NetCheck.isPrivatePeer(peer)) msg(Status.FORBIDDEN, "Local network only")
+        else route(session, session.parameters)
     } catch (e: SecurityException) {
         msg(Status.FORBIDDEN, e.message ?: "denied")
     } catch (e: Exception) {
@@ -132,7 +140,7 @@ class Server(private val ctx: Context, private val pin: String) : NanoHTTPD(PORT
         when (s.uri) {
             "/hello" -> return json(
                 JSONObject().put("app", "phonelink").put("id", Store.deviceId(ctx))
-                    .put("name", Store.deviceName()).toString()
+                    .put("name", Store.deviceName()).put("sync", 1).toString()
             )
             "/challenge" -> return challenge()
         }
@@ -149,6 +157,11 @@ class Server(private val ctx: Context, private val pin: String) : NanoHTTPD(PORT
             fails++
             return msg(Status.FORBIDDEN, "Wrong PIN")
         }
+        if (s.uri.startsWith("/sync/")) {
+            // sync changes files, so the PIN alone is not enough: a remembered (paired) phone is required
+            if (who == "PIN") return msg(Status.FORBIDDEN, "Sync needs a remembered phone: connect once with 'Remember this phone' ticked")
+            return syncRoute(s, q)
+        }
         return when (s.uri) {
             "/ping" -> msg(Status.OK, "ok")
             "/list" -> list(q.p("path"))
@@ -160,6 +173,31 @@ class Server(private val ctx: Context, private val pin: String) : NanoHTTPD(PORT
             "/upload" -> upload(s, q.p("path"), q.p("name"), q.p("offset").toLongOrNull(), q.p("total").toLongOrNull(), who)
             else -> msg(Status.NOT_FOUND, "Not found")
         }
+    }
+
+    private class Code(private val c: Int) : NanoHTTPD.Response.IStatus {
+        override fun getRequestStatus(): Int = c
+        override fun getDescription(): String = when (c) {
+            200 -> "200 OK"
+            400 -> "400 Bad Request"
+            403 -> "403 Forbidden"
+            404 -> "404 Not Found"
+            409 -> "409 Conflict"
+            416 -> "416 Requested Range Not Satisfiable"
+            503 -> "503 Service Unavailable"
+            else -> "500 Internal Server Error"
+        }
+    }
+
+    private fun syncRoute(s: IHTTPSession, q: Map<String, List<String>>): Response {
+        val flat = HashMap<String, String>()
+        for ((k, v) in q) flat[k] = v.firstOrNull() ?: ""
+        val len = s.headers["content-length"]?.toLongOrNull() ?: 0L
+        val r = syncCore.handle(s.uri.removePrefix("/sync/"), flat, s.inputStream, len)
+        val body = r.stream ?: ByteArrayInputStream(r.bytes ?: ByteArray(0))
+        val res = newFixedLengthResponse(Code(r.status), r.type, body, r.length)
+        if (r.status >= 400) res.closeConnection(true)
+        return res
     }
 
     private fun msg(s: Status, m: String): Response {

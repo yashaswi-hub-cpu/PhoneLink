@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="@android:style/Theme.Material.Light">
+        <item name="android:colorBackground">#FFF9DB</item>
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:colorPrimary">#FFE58F</item>
+        <item name="android:colorPrimaryDark">#FFE58F</item>
+        <item name="android:colorAccent">#B7791F</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+    <color name="bg">#FFF9DB</color>
+</resources>

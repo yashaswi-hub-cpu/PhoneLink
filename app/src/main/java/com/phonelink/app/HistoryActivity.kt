@@ -69,6 +69,7 @@ class HistoryActivity : Activity() {
             "sent" -> "Shared"
             "pair" -> "Phone allowed"
             "conn" -> "Phone connected"
+            "sync" -> "Synced"
             else -> r.kind
         }
         val state = if (r.ok) "" else " (failed)"

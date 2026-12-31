@@ -2,4 +2,6 @@
 <paths>
     <cache-path name="open" path="open/" />
     <external-path name="storage" path="." />
+    <external-files-path name="appext" path="." />
+    <files-path name="offline" path="offline/" />
 </paths>

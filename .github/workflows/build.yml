@@ -2,6 +2,7 @@ name: Build APK
 on:
   push:
     branches: [main, master]
+  pull_request:
   workflow_dispatch:
 jobs:
   build:
@@ -20,3 +21,13 @@ jobs:
         with:
           name: PhoneLink-apk
           path: app/build/outputs/apk/release/app-release.apk
+      # Unit tests run after the APK is built, so a failing test never blocks the APK but does turn the run red.
+      # They start a real local HTTP server and run the sync engine against it (offline queue, resume, conflicts, selective sync).
+      - name: Unit tests
+        run: gradle testDebugUnitTest --no-daemon
+      - name: Keep test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneLink-test-report
+          path: app/build/reports/tests/testDebugUnitTest/
